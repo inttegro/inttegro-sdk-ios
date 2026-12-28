@@ -7,6 +7,8 @@ iOS application.
 
 ## Install
 
+Build with Xcode 26 or later. The minimum deployment target is iOS 16.
+
 In Xcode, choose **File → Add Package Dependencies** and enter:
 
 ```text
