@@ -11,10 +11,15 @@ module or engine instance. It owns validated configuration and the active sheet,
 which prevents state from leaking across multiple React Native bridges or
 Flutter engines in the same process.
 
-The bridge accepts a versioned dictionary containing the public Order ID,
-optional return URL, restrained appearance values, telemetry context, and
-presentation features. It rejects unsupported wallet configuration and never
-accepts merchant credentials or client-authored commercial terms.
+The bridge accepts one public Order ID or Purchase Intent ID, an optional
+return URL, appearance values, telemetry context and presentation features.
+Configure Apple Pay in the host target with its entitlement, merchant ID and
+country. The bridge rejects a `wallets` dictionary.
+
+Register `inttegro-<lowercase-bundle-id>`. Forward incoming app or scene URLs
+to ``PaymentSheetCoordinator/handleStripeReturn(_:)`` before other URL routing.
+A `true` result means the SDK handled the URL. Keep card data, payment references,
+authentication tokens and client secrets out of framework events and logs.
 
 ## Preserve native ownership
 

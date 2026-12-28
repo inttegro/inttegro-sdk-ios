@@ -30,7 +30,7 @@ struct CheckoutPaymentSheetAdapterTests {
                 "payment": {
                   "status": "initiated",
                   "amount": {"value": 1250, "currency": "ghs"},
-                  "payment_method_types": ["mobile_money"]
+                  "payment_method_types": {}
                 },
                 "invoice": {"beneficiary": {"name": "Field & Form"}}
               }
@@ -45,6 +45,17 @@ struct CheckoutPaymentSheetAdapterTests {
 
         #expect(intent.products.first?.fixedAmount?.value == 1_250)
         #expect(intent.maximumQuantity == 4)
+        let lookupRequest = try #require(await transport.request(for: "/checkout/lookup"))
+        let lookupBody = try #require(lookupRequest.httpBody)
+        let lookupJSON = try #require(
+            JSONSerialization.jsonObject(with: lookupBody) as? [String: Any]
+        )
+        #expect(lookupJSON["purchase_intent_id"] as? String == "sale_fixed")
+        let requestMeta = try #require(lookupJSON["request_meta"] as? [String: Any])
+        let responseMeta = try #require(requestMeta["response"] as? [String: Any])
+        let projection = try #require(responseMeta["projection"] as? [String: Any])
+        let product = try #require(projection["product"] as? [String: Any])
+        #expect(product["omit"] as? [String] == ["media"])
         #expect(await transport.request(for: "/checkout/pay") == nil)
 
         let result = try await adapter.payPurchaseIntent(
@@ -296,8 +307,9 @@ struct CheckoutPaymentSheetAdapterTests {
         ])
         let request = try #require(await transport.request(for: "/checkout/lookup"))
         let body = try #require(request.httpBody)
-        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: String])
-        #expect(json == ["order_id": "or_test"])
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(json["order_id"] as? String == "or_test")
+        #expect(json["include_native_payment_methods"] as? Bool == true)
         #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
     }
 
@@ -595,6 +607,51 @@ struct CheckoutPaymentSheetAdapterTests {
             Issue.record("Expected an attached payment method to be required")
         } catch let error as PaymentSheetError {
             #expect(error.code == "payment_method_required")
+        }
+    }
+
+    @Test("Honors the shared method map for saved and new methods")
+    func sharedMethodEligibility() async throws {
+        func lookup(_ rules: String, failed: Bool = false, currency: String = "GHS") async throws -> PaymentSheetSession {
+            let transport = StubTransport(responses: [
+                "/checkout/lookup": """
+                {"order":{"id":"or_test","status":"requires_payment","payment":{
+                  "amount":{"value":12500,"currency":"\(currency)"},
+                  "payment_method_types":\(rules),
+                  "method_lookup_failed":\(failed),
+                  "payment_method":{"id":"pm_test","type":"mobile_money"}
+                }}}
+                """
+            ])
+            return try await makeAdapter(transport).retrieveCheckout(orderID: "or_test")
+        }
+
+        let session = try await lookup(#"{"card":{"enabled":true,"stripe":{"publishable_key":"pk_test_example","account_id":"acct_merchant"},"preferred":true},"mobile_money":{"enabled":true,"rank":2,"local":true}}"#)
+        #expect(session.paymentMethods.map(\.id) == ["pm_test", "stripe_card", "new_mobile_money"])
+        #expect(session.paymentMethods.map(\.isAdditional) == [false, false, true])
+        #expect(session.defaultMethodID == nil)
+        let card = try await lookup(#"{"card":{"enabled":true,"stripe":{"publishable_key":"pk_test_example","account_id":"acct_merchant"}}}"#)
+        let method = try #require(card.paymentMethods.first)
+        #expect(method.stripe?.accountID == "acct_merchant")
+        do {
+            _ = try await lookup(#"{"mobile_money":{"enabled":true}}"#, currency: "EUR")
+            Issue.record("A foreign invoice requires quote approval")
+        } catch let error as PaymentSheetError {
+            #expect(error.code == "unsupported_payment_method")
+        }
+        for rules in ["{}", #"{"mobile_money":{"enabled":false}}"#] {
+            do {
+                _ = try await lookup(rules)
+                Issue.record("A saved method must not bypass Checkout eligibility")
+            } catch let error as PaymentSheetError {
+                #expect(error.code == "unsupported_payment_method")
+            }
+        }
+        do {
+            _ = try await lookup("{}", failed: true)
+            Issue.record("Expected a transient method lookup error")
+        } catch let error as PaymentSheetError {
+            #expect(error.code == "checkout_unavailable")
         }
     }
 
@@ -1013,6 +1070,168 @@ struct CheckoutPaymentSheetAdapterTests {
             #expect(error.code == "temporarily_unavailable")
             #expect(error.requestID == "req_retry")
             #expect(error.retryAfterSeconds == 30)
+        }
+    }
+
+    @Test("Buy lookup, saved card, Ghana priority, native cancellation and verified completion")
+    func mobileCheckout() async throws {
+        let response = """
+        {"order":{"id":"or_test","status":"requires_payment","payment":{
+          "amount":{"value":1000,"currency":"GHS"},
+          "next_action":{"type":"execute"},
+          "payment_method":{"id":"pm_1","type":"card","card":{"last4":"4242"}},
+          "payment_method_types":{"card":{"enabled":true,"stripe":{"publishable_key":"pk_test_example","account_id":"acct_merchant"},"rank":2},
+            "link":{"enabled":true,"stripe":{"publishable_key":"pk_test_example","account_id":"acct_merchant"},"rank":3},"ideal":{"enabled":false},
+            "mobile_money":{"enabled":true,"local":true,"preferred":true}}
+        }}}
+        """
+        let transport = StubTransport(responses: [
+            "/buy/sale_test/intent": #"{"orderId":"or_test"}"#,
+            "/checkout/lookup": response,
+        ])
+        let adapter = makeAdapter(transport)
+        let selection = PaymentSheetPurchaseSelection(productID: "prod_1", quantity: 2, customer: .init(name: "Ama"))
+        let session = try await adapter.preparePurchase(id: "sale_test", selection: selection)
+        _ = try await adapter.preparePurchase(id: "sale_test", selection: selection)
+        let keys = await transport.idempotencyKeys(for: "/buy/sale_test/intent")
+        #expect(keys.count == 2 && keys.first == keys.last && keys.first?.hasPrefix("pages-buy-") == true)
+        #expect(session.paymentMethods.map(\.id) == ["new_mobile_money", "pm_1", "stripe_card", "stripe_link"])
+        #expect(session.paymentMethods.filter(\.isAdditional).map(\.id) == ["stripe_card", "stripe_link"])
+        #expect(session.pickerMethods(allowChange: false).map(\.id) == ["pm_1"])
+        #expect(session.paymentMethods[1].detail == "•••• 4242")
+        let oneTime = response.replacingOccurrences(of: #""id":"pm_1""#, with: #""id":"pm_1","ephemeral":true"#)
+        let retry = makeAdapter(StubTransport(responses: ["/checkout/lookup": oneTime]))
+        let fresh = try await retry.retrieveCheckout(orderID: "or_test")
+        #expect(fresh.paymentMethods.map(\.id) == ["new_mobile_money", "stripe_card", "stripe_link"])
+        #expect(session.paymentMethods[1].stripe == session.paymentMethods[2].stripe)
+        #expect(try await adapter.stripeResult(session: session) == nil)
+        #expect(await transport.request(for: "/checkout/pay") == nil)
+        let paid = makeAdapter(StubTransport(responses: [
+            "/checkout/lookup": #"{"order":{"id":"or_test","status":"paid"}}"#
+        ]))
+        guard case .completed = try await paid.stripeResult(session: session) else {
+            Issue.record("Expected a verified completion")
+            return
+        }
+    }
+
+    @Test("Closing the Stripe sheet checks the order, resets after cancellation and completes only once")
+    @MainActor
+    func nativeLifecycle() async throws {
+        let unpaid = """
+        {"order":{"id":"or_test","status":"requires_payment","payment":{
+          "amount":{"value":1000,"currency":"GHS"},"next_action":{"type":"execute"},
+          "payment_method_types":{"card":{"enabled":true,"stripe":{"publishable_key":"pk_test_example","account_id":"acct_merchant"},"preferred":true},
+            "mobile_money":{"enabled":true,"local":true}}
+        }}}
+        """
+        let paid = #"{"order":{"id":"or_test","status":"paid"}}"#
+        let transport = SequencedStubTransport(responses: [unpaid, unpaid, paid].map {
+            .init(statusCode: 200, body: $0, headers: [:])
+        })
+        let adapter = CheckoutPaymentSheetAdapter(
+            baseURL: URL(string: "https://example.test")!,
+            executeRequest: { request in try await transport.execute(request) }
+        )
+        let model = PaymentSheetViewModel(configuration: try .init(orderID: "or_test"), adapter: adapter)
+        await model.load()
+        let methods = try #require(model.currentSession?.paymentMethods)
+        #expect(methods.map(\.id) == ["new_mobile_money", "stripe_card"])
+        #expect(!model.canPay)
+        let canceled = try #require(model.beginStripe(methods[1], wallet: false))
+        #expect(model.beginStripe(methods[1], wallet: false) == nil)
+        #expect(await model.finishStripe(canceled, result: .canceled) == nil)
+        #expect(!model.isProcessing && !model.canPay)
+        #expect(await transport.idempotencyKeys.isEmpty)
+        let next = try #require(model.beginStripe(methods[1], wallet: false))
+        _ = try await next.submit("pm_retry", returnURL: "inttegro-org.example://stripe-return")
+        guard case .completed = await model.finishStripe(next, result: .completed) else {
+            Issue.record("Expected an authoritative paid lookup")
+            return
+        }
+        #expect(await model.finishStripe(next, result: .completed) == nil)
+        #expect(await transport.idempotencyKeys.count == 1)
+    }
+
+    @Test("Only a current quote for the original invoice can fund Mobile Money")
+    func foreignCurrency() async throws {
+        let id = "mq_" + String(repeating: "a", count: 64)
+        let response = """
+        {"order":{"id":"or_test","status":"requires_payment","payment":{
+          "amount":{"value":1000,"currency":"EUR"},"payment_method":{"id":"pm_1","type":"mobile_money"},
+          "payment_method_types":{"card":{"enabled":true,"stripe":{"publishable_key":"pk_test_example","account_id":"acct_merchant"}},"mobile_money":{"enabled":true,"local":true}},
+          "mobile_money_quote":{"id":"\(id)","invoice_amount":{"value":1000,"currency":"EUR"},
+            "amount":{"value":12000,"currency":"GHS"},"rate":"12.00","expires_at":"2099-01-01T00:00:00Z"}
+        }}}
+        """
+        let transport = StubTransport(responses: [
+            "/checkout/lookup": response, "/checkout/pay": #"{"order":{"id":"or_test","status":"paid"}}"#
+        ])
+        let adapter = makeAdapter(transport)
+        let session = try await adapter.retrieveCheckout(orderID: "or_test")
+        #expect(session.amount.currency == "EUR")
+        #expect(session.mobileMoneyQuote?.converted.value == 12000)
+        _ = try await adapter.pay(session: session, selection: .saved(session.paymentMethods[0]))
+        let request = await transport.request(for: "/checkout/pay")
+        let data = try #require(request?.httpBody)
+        let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(body["mobile_money_quote_id"] as? String == id)
+        #expect(body["payment_method_id"] as? String == "pm_1")
+        for invalid in [response.replacingOccurrences(of: "2099-", with: "2001-"),
+                        response.replacingOccurrences(of: "12000", with: "0"),
+                        response.replacingOccurrences(of: "invoice_amount", with: "missing")] {
+            let stale = makeAdapter(StubTransport(responses: ["/checkout/lookup": invalid]))
+            let updated = try await stale.retrieveCheckout(orderID: "or_test")
+            #expect(updated.paymentMethods.map(\.id) == ["stripe_card"])
+        }
+    }
+
+    @Test("Direct and MoR collect Stripe references with a scoped proof and invoice amount")
+    func nativeReferences() async throws {
+        for direct in [true, false] {
+            let suffix = direct ? #","account_id":"acct_merchant""# : ""
+            let config = #""publishable_key":"pk_test_example""# + suffix
+            let type = direct ? "card" : "ideal"
+            let field = direct ? "payment_method_id" : "confirmation_token_id"
+            let reference = direct ? "pm_card123" : "ctoken_ideal123"
+            let lookup = """
+            {"order":{"id":"or_test","status":"requires_payment","payment":{
+              "amount":{"value":1250,"currency":"EUR"},"payment_method_types":{
+              "\(type)":{"enabled":true,"stripe":{\(config)}},"eps":{"enabled":true}}
+            }}}
+            """
+            let response = """
+            {"order":{"id":"or_test","status":"requires_payment","payment":{"status":"requires_action","next_action":{"type":"authenticate_payment"}}}}
+            """
+            let secret = "pi_test_secret_example"
+            for mismatch in [false, true] {
+                let changed = mismatch ? (direct ? "" : #","account_id":"acct_unrelated""#) : suffix
+                let transport = StubTransport(responses: [
+                    "/checkout/lookup": lookup, "/checkout/pay": response,
+                    "/checkout/stripe_intent": """
+                    {"stripe":{"client_secret":"\(secret)","publishable_key":"pk_test_example"\(changed)}}
+                    """,
+                ])
+                let adapter = makeAdapter(transport)
+                let session = try await adapter.retrieveCheckout(orderID: "or_test")
+                #expect(session.paymentMethods.map(\.stripeType) == [type])
+                let callback = "inttegro-org.example://stripe-return"
+                do {
+                    let received = try await adapter.submitStripe(session: session, method: session.paymentMethods[0],
+                        reference: reference, returnURL: callback, requiresSecret: !direct)
+                    #expect(!mismatch && received == secret)
+                } catch PaymentSheetError.checkoutUnavailable { #expect(mismatch) }
+                let pay = try #require(await transport.request(for: "/checkout/pay")?.httpBody)
+                let body = try #require(JSONSerialization.jsonObject(with: pay) as? [String: Any])
+                let amount = try #require(body["expected_amount"] as? [String: Any])
+                #expect(amount["currency"] as? String == "eur")
+                #expect(amount["value"] as? Int == 1250)
+                let data = try #require(body["payment_method_data"] as? [String: Any])
+                #expect(data["type"] as? String == type)
+                #expect(data["stripe"] as? [String: String] == [field: reference, "return_url": callback])
+                let intent = try #require(await transport.request(for: "/checkout/stripe_intent")?.httpBody)
+                #expect(try JSONSerialization.jsonObject(with: intent) as? [String: String] == ["order_id": "or_test", field: reference])
+            }
         }
     }
 

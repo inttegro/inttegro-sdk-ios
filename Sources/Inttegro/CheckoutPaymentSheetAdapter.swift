@@ -63,9 +63,9 @@ public struct CheckoutPaymentSheetAdapter: PaymentSheetAdapter {
     public func retrieveCheckout(orderID: String) async throws -> PaymentSheetSession {
         let envelope = try await post(
             path: "checkout/lookup",
-            body: ["order_id": orderID]
+            body: ["order_id": orderID, "include_native_payment_methods": true]
         )
-        guard let order = envelope.order else {
+        guard let order = envelope.order, order.id == orderID else {
             throw PaymentSheetRequestError(
                 code: "invalid_checkout_response",
                 message: "Inttegro returned an invalid checkout response.",
@@ -73,7 +73,7 @@ public struct CheckoutPaymentSheetAdapter: PaymentSheetAdapter {
                 retryAfterSeconds: envelope.metadata.retryAfterSeconds
             )
         }
-        return try order.paymentSheetSession
+        return try order.makePaymentSheetSession()
     }
 
     /// Retrieves the client-safe Buy-link product choices.
@@ -82,7 +82,16 @@ public struct CheckoutPaymentSheetAdapter: PaymentSheetAdapter {
     ) async throws -> PaymentSheetPurchaseIntent {
         let envelope = try await post(
             path: "checkout/lookup",
-            body: ["purchase_intent_id": purchaseIntentID]
+            body: [
+                "purchase_intent_id": purchaseIntentID,
+                "request_meta": [
+                    "response": [
+                        "projection": [
+                            "product": ["omit": ["media"]]
+                        ]
+                    ]
+                ]
+            ]
         )
         if let error = envelope.error {
             throw error.checkoutError(metadata: envelope.metadata)
@@ -98,7 +107,40 @@ public struct CheckoutPaymentSheetAdapter: PaymentSheetAdapter {
         return try purchaseIntent.paymentSheetPurchaseIntent
     }
 
-    /// Creates the Order and starts payment only when the payer presses Pay.
+    // Mirror web Buy checkout. Finalization resolves the real amount, merchant
+    // and eligible methods. Retries of the same selection reuse its attempt.
+    func preparePurchase(id: String, selection: PaymentSheetPurchaseSelection) async throws -> PaymentSheetSession {
+        guard id.range(of: "^sale_[a-zA-Z0-9_-]+$", options: .regularExpression) != nil else {
+            throw PaymentSheetError.invalidConfiguration("A Buy link is required.")
+        }
+        let pages = baseURL.host == "api.inttegro.com" ? URL(string: "https://pages.inttegro.com")! : baseURL
+        var customer = ["name": selection.customer.name]
+        customer["email"] = selection.customer.emailAddress
+        customer["phone"] = selection.customer.phoneNumber
+        var body: [String: Any] = [
+            "customer": customer, "variant_product_id": selection.productID,
+            "quantity": selection.quantity
+        ]
+        if let amount = selection.selectedAmount {
+            body["selected_amount"] = ["currency": amount.currency.lowercased(), "value": amount.value]
+        }
+        let data = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        let key = await attemptKeys.key(operation: "prepare", fingerprint: id + "#" + data.base64EncodedString())
+        var request = URLRequest(url: pages.appendingPathComponent("buy/\(id)/intent"))
+        request.httpMethod = "POST"
+        request.httpBody = data
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("pages-buy-\(key)", forHTTPHeaderField: "Idempotency-Key")
+        let (responseData, response) = try await executeRequest(request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let result = try JSONSerialization.jsonObject(with: responseData) as? [String: Any],
+              let orderID = result["orderId"] as? String,
+              orderID.range(of: "^or_[a-zA-Z0-9_-]+$", options: .regularExpression) != nil
+        else { throw PaymentSheetError.checkoutUnavailable }
+        return try await retrieveCheckout(orderID: orderID)
+    }
+
+    /// Combines Order creation and payment for a single-request integration. The native sheet prepares the Order on Continue.
     public func payPurchaseIntent(
         purchaseIntentID: String,
         purchaseSelection: PaymentSheetPurchaseSelection,
@@ -154,7 +196,7 @@ public struct CheckoutPaymentSheetAdapter: PaymentSheetAdapter {
                 retryAfterSeconds: envelope.metadata.retryAfterSeconds
             )
         }
-        let session = try order.paymentSheetSession
+        let session = try order.makePaymentSheetSession(requiresSelection: false)
         if let error = envelope.error {
             let requestError = error.checkoutError(metadata: envelope.metadata)
             return PaymentSheetPurchasePaymentResult(
@@ -209,7 +251,11 @@ public struct CheckoutPaymentSheetAdapter: PaymentSheetAdapter {
                 retryAfterSeconds: envelope.metadata.retryAfterSeconds
             )
         }
-        return try order.paymentSheetSession
+        guard order.id == orderID else { throw PaymentSheetError.checkoutUnavailable }
+        if order.payment?.paymentMethodTypes?.rules.contains(where: { $0.key != "mobile_money" && $0.value.enabled }) == true {
+            return try await retrieveCheckout(orderID: orderID)
+        }
+        return try order.makePaymentSheetSession()
     }
 
     /// Starts or retries payment with a stable key for the exact selection.
@@ -220,11 +266,24 @@ public struct CheckoutPaymentSheetAdapter: PaymentSheetAdapter {
         session: PaymentSheetSession,
         selection: PaymentSheetPaymentSelection
     ) async throws -> PaymentSheetPaymentOutcome {
-        let request = paymentRequest(
+        if case let .saved(method) = selection,
+           method.kind == .stripe || !session.paymentMethods.contains(method) {
+            throw PaymentSheetError.confirmationFailed(code: "unsupported_payment_method", message: "Choose an available payment method.")
+        }
+        var request = paymentRequest(
             referenceName: "order_id",
             referenceID: session.id,
             selection: selection
         )
+        if session.amount.currency.uppercased() != "GHS" {
+            guard let quote = session.mobileMoneyQuote, quote.valid(for: session.amount) else {
+                throw PaymentSheetError.confirmationFailed(
+                    code: "mobile_money_quote_expired", message: "Refresh the exchange rate before paying."
+                )
+            }
+            request.body["mobile_money_quote_id"] = quote.id
+            request.fingerprint += "#" + quote.id
+        }
         let idempotencyKey = await attemptKeys.key(
             operation: "pay",
             fingerprint: request.fingerprint
@@ -300,6 +359,66 @@ public struct CheckoutPaymentSheetAdapter: PaymentSheetAdapter {
         return try paymentOutcome(from: envelope)
     }
 
+    // The device submits only a Stripe reference or an already attached Inttegro method.
+    // A client secret is retrieved separately and only by the originating attempt.
+    func submitStripe(
+        session: PaymentSheetSession, method: PaymentSheetSession.PaymentMethod,
+        reference: String, returnURL: String, requiresSecret: Bool = false
+    ) async throws -> String? {
+        guard let account = method.stripe, account.valid, let type = method.stripeType,
+              session.paymentMethods.contains(method), method.kind == .stripe,
+              session.amount.value > 0 else { throw PaymentSheetError.checkoutUnavailable }
+
+        let amount = session.amount
+        var body: [String: Any] = [
+            "order_id": session.id,
+            "expected_amount": ["value": amount.value, "currency": amount.currency.lowercased()],
+        ]
+        let field: String
+        if method.source == .saved {
+            field = "authentication_token"
+            body["payment_method_id"] = method.id
+            body[field] = reference
+        } else {
+            field = reference.hasPrefix("pm_") ? "payment_method_id" : "confirmation_token_id"
+            body["payment_method_data"] = [
+                "type": type,
+                "stripe": [field: reference, "return_url": returnURL],
+            ]
+        }
+        let fingerprint = "\(session.id)#\(amount.currency)#\(amount.value)#\(method.id)#\(reference)#\(returnURL)"
+        let key = await attemptKeys.key(operation: "pay", fingerprint: fingerprint)
+        let payment = try await post(path: "checkout/pay", body: body, idempotencyKey: key)
+        if let error = payment.error ?? payment.order?.payment?.latestError {
+            throw error.confirmationError(metadata: payment.metadata)
+        }
+        guard payment.order?.id == session.id else { throw PaymentSheetError.checkoutUnavailable }
+        if !requiresSecret, payment.order?.payment?.nextAction?.type != "authenticate_payment" {
+            return nil
+        }
+        let intent = try await post(
+            path: "checkout/stripe_intent", body: ["order_id": session.id, field: reference]
+        )
+        guard intent.error == nil, let stripe = intent.stripe, stripe.publishableKey == account.publishableKey,
+              stripe.accountID == account.accountID, stripe.clientSecret.hasPrefix("pi_"),
+              stripe.clientSecret.contains("_secret_") else { throw PaymentSheetError.checkoutUnavailable }
+        return stripe.clientSecret
+    }
+
+    func stripeResult(session: PaymentSheetSession) async throws -> PaymentSheetPaymentOutcome? {
+        let envelope = try await post(path: "checkout/lookup", body: ["order_id": session.id])
+        guard let order = envelope.order, order.id == session.id else { throw PaymentSheetError.checkoutUnavailable }
+        let payment = order.payment
+        if !["paid", "completed"].contains(order.status), payment?.status != "paid" {
+            if payment?.nextAction?.type == "authenticate_payment" { return nil }
+            if payment?.nextAction == nil || payment?.nextAction?.type == "execute",
+               payment?.latestError == nil,
+               !["processing", "pending", "submitted", "in_progress", "executed"].contains(payment?.status ?? ""),
+               order.status != "processing" { return nil }
+        }
+        return try paymentOutcome(from: envelope)
+    }
+
     private func paymentOutcome(from envelope: CheckoutEnvelope) throws -> PaymentSheetPaymentOutcome {
         if let error = envelope.error {
             throw error.confirmationError(metadata: envelope.metadata)
@@ -327,6 +446,7 @@ public struct CheckoutPaymentSheetAdapter: PaymentSheetAdapter {
         if let action = try order.externalAction {
             return .pending(action)
         }
+        if order.payment?.nextAction?.type == "authenticate_payment" { return .pending(nil) }
         if order.payment?.nextAction?.type == "execute" || order.payment?.nextAction == nil {
             return .pending(nil)
         }
@@ -411,11 +531,11 @@ public struct CheckoutPaymentSheetAdapter: PaymentSheetAdapter {
         let operation = path.replacingOccurrences(of: "/", with: ".")
         telemetry?.emit(.requestPrepared, operation: operation)
         let endpoint = baseURL.appendingPathComponent(path)
-        var request = URLRequest(url: endpoint)
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("inttegro-sdk-ios/0.4.3", forHTTPHeaderField: "User-Agent")
+        request.setValue("inttegro-sdk-ios/0.5.0", forHTTPHeaderField: "User-Agent")
         telemetry?.applyTraceContext(to: &request)
         if let idempotencyKey {
             request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
@@ -540,12 +660,23 @@ private actor PaymentAttemptKeys {
 
 private struct CheckoutEnvelope: Decodable {
     let order: CheckoutOrderResponse?
+    struct StripeIntent: Decodable {
+        let clientSecret: String
+        let publishableKey: String
+        let accountID: String?
+        enum CodingKeys: String, CodingKey {
+            case clientSecret = "client_secret"
+            case publishableKey = "publishable_key"
+            case accountID = "account_id"
+        }
+    }
+    let stripe: StripeIntent?
     let purchaseIntent: CheckoutPurchaseIntent?
     let error: CheckoutAPIError?
     var metadata = CheckoutResponseMetadata()
 
     private enum CodingKeys: String, CodingKey {
-        case order, error
+        case order, error, stripe
         case purchaseIntent = "purchase_intent"
     }
 }
@@ -934,7 +1065,16 @@ private struct CheckoutOrderResponse: Decodable {
         let amount: Money?
         let status: String?
         let dueAt: String?
-        let paymentMethodTypes: [String]?
+        let paymentMethodTypes: CheckoutMethods?
+        // A bad FX quote must not invalidate an otherwise payable card order.
+        struct QuoteField: Decodable {
+            let value: MobileMoneyQuote?
+            init(from decoder: Decoder) throws {
+                value = try? MobileMoneyQuote(from: decoder)
+            }
+        }
+        let quote: QuoteField?
+        let methodLookupFailed: Bool?
         let paymentMethod: PaymentMethod?
         let nextAction: NextAction?
         let latestError: CheckoutAPIError?
@@ -944,6 +1084,8 @@ private struct CheckoutOrderResponse: Decodable {
             case id, amount, status, receipt
             case dueAt = "due_at"
             case paymentMethodTypes = "payment_method_types"
+            case quote = "mobile_money_quote"
+            case methodLookupFailed = "method_lookup_failed"
             case paymentMethod = "payment_method"
             case nextAction = "next_action"
             case latestError = "latest_error"
@@ -954,9 +1096,17 @@ private struct CheckoutOrderResponse: Decodable {
         let id: String
         let type: String
         let mobileMoney: MobileMoney?
+        let historical: Bool?
+        let active: Bool?
+        let ephemeral: Bool?
+        let card: Card?
+
+        struct Card: Decodable {
+            let last4: String?
+        }
 
         enum CodingKeys: String, CodingKey {
-            case id, type
+            case id, type, historical, active, ephemeral, card
             case mobileMoney = "mobile_money"
         }
 
@@ -1075,30 +1225,57 @@ private struct CheckoutOrderResponse: Decodable {
         )
     }
 
-    var paymentSheetSession: PaymentSheetSession {
-        get throws {
+    func makePaymentSheetSession(requiresSelection: Bool = true) throws -> PaymentSheetSession {
         guard let amount = payment?.amount ?? lineItemGroup?.total else {
             throw PaymentSheetError.confirmationFailed(
                 code: "invalid_checkout_response",
                 message: "The checkout does not include a payable amount."
             )
         }
-        var methods: [PaymentSheetSession.PaymentMethod] = []
-        if let attachedMethod = payment?.paymentMethod {
-            methods.append(try attachedMethod.paymentSheetMethod)
+        let total = PaymentSheetSession.Money(value: amount.value, currency: amount.currency)
+        let original = lineItemGroup?.total ?? amount
+        let options = payment?.paymentMethodTypes
+        let mobileMoney = options?.rules["mobile_money"]?.enabled == true
+        let quote = payment?.quote?.value.flatMap { value in
+            mobileMoney && value.valid(for: total) && original.value == total.value &&
+                original.currency.uppercased() == total.currency.uppercased() ? value : nil
         }
-        if payment?.paymentMethodTypes?.contains("mobile_money") == true {
-            methods.append(
-                .init(
-                    id: "new_mobile_money",
-                    kind: .mobileMoney,
-                    source: .new,
-                    label: methods.isEmpty ? "Mobile money" : "Use another mobile money number",
-                    detail: "MTN MoMo, Telecel Cash, or AirtelTigo Money"
+        let legacy = options?.legacy != false
+        let needsQuote = amount.currency.uppercased() != "GHS" && quote == nil &&
+            (mobileMoney || (legacy && payment?.paymentMethod?.type == "mobile_money"))
+        var saved: PaymentSheetSession.PaymentMethod?
+        if let method = payment?.paymentMethod, method.historical != true, method.active != false,
+           legacy || options?.rules[method.type]?.enabled == true {
+            if method.type != "mobile_money", options?.rules[method.type]?.enabled == true {
+                if method.ephemeral != true, !method.id.contains("_secret_"),
+                   method.id.range(of: "^pm_[A-Za-z0-9_-]+$", options: .regularExpression) != nil {
+                    let digits = method.type == "card" ? method.card?.last4 : nil
+                    let detail = digits.flatMap { value in
+                        value.range(of: "^[0-9]{4}$", options: .regularExpression) != nil ? "•••• " + value : nil
+                    }
+                    saved = .init(id: method.id, kind: .stripe, label: "Saved " + CheckoutMethods.label(method.type),
+                                  detail: detail)
+                    saved?.stripeType = method.type
+                }
+            } else {
+                saved = try method.paymentSheetMethod
+            }
+        }
+        let methods = options?.choices(saved: saved, allowMoMo: !needsQuote)
+            ?? (needsQuote ? [] : [saved].compactMap { $0 })
+        if requiresSelection && methods.isEmpty {
+            if needsQuote {
+                throw PaymentSheetError.confirmationFailed(
+                    code: "unsupported_payment_method",
+                    message: "A current GHS quote is unavailable. Refresh checkout and try again."
                 )
-            )
-        }
-        guard !methods.isEmpty else {
+            }
+            if payment?.methodLookupFailed == true {
+                throw PaymentSheetError.confirmationFailed(
+                    code: "checkout_unavailable",
+                    message: "Payment methods could not be loaded. Please try again."
+                )
+            }
             throw PaymentSheetError.confirmationFailed(
                 code: payment?.paymentMethod == nil
                     ? "payment_method_required" : "unsupported_payment_method",
@@ -1117,7 +1294,7 @@ private struct CheckoutOrderResponse: Decodable {
             ?? Self.date(from: payment?.dueAt)
             ?? .distantFuture
 
-        return PaymentSheetSession(
+        var session = PaymentSheetSession(
             id: id,
             merchant: .init(
                 displayName: displayName,
@@ -1135,7 +1312,8 @@ private struct CheckoutOrderResponse: Decodable {
             } ?? [],
             documents: paymentSheetDocuments
         )
-        }
+        session.mobileMoneyQuote = quote
+        return session
     }
 
     private static func httpsURL(from value: String?) -> URL? {

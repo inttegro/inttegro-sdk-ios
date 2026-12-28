@@ -7,7 +7,7 @@ Inttegro's native payment sheet.
 
 Your backend owns merchant authentication and Order creation. Never return an
 Inttegro API key to the application. The value passed to
-``PaymentSheetConfiguration/init(orderID:returnURL:appearance:telemetry:features:)``
+``PaymentSheetConfiguration/init(orderID:title:returnURL:appearance:telemetry:features:)``
 is the public Order ID for Checkout, not a merchant credential.
 
 Add the Inttegro package to your application, link the `Inttegro` product, and
@@ -16,6 +16,22 @@ import the module:
 ```swift
 import Inttegro
 ```
+
+## Configure app returns and Apple Pay
+
+Use Swift 6.1 or later and target iOS 16 or later. Register the URL scheme
+`inttegro-<lowercase-bundle-id>` in the target's URL Types. For the bundle ID
+`org.example.Store`, register `inttegro-org.example.store`. Keep the merchant's
+`returnURL` separate from this callback.
+
+SwiftUI handles payment returns in the sheet. In UIKit, give each incoming app
+or scene URL to ``PaymentSheet/handleStripeReturn(_:)`` before normal routing.
+Stop routing when the method returns `true`.
+
+For Apple Pay, enable the capability and configure the merchant ID with Stripe.
+In `Info.plist` set `InttegroApplePayMerchantID` to that ID and
+`InttegroMerchantCountryCode` to the merchant's uppercase two-letter country
+code. The order must accept cards and the device needs an eligible wallet card.
 
 ## Create configuration
 
@@ -39,6 +55,19 @@ let configuration = try PaymentSheetConfiguration(
 Feature options affect presentation only. Amount, currency, merchant identity,
 line-item totals, saved payment methods, and shipping details remain controlled
 by Checkout.
+
+For a Buy link, initialize the same sheet using just the public Purchase
+Intent ID.
+
+```swift
+let configuration = try PaymentSheetConfiguration(
+    purchaseIntentID: buyLink.purchaseIntentID
+)
+```
+
+On **Continue**, the SDK prepares a finalized Order from the payer's choices
+before resolving payment methods. The payer can still leave without submitting
+payment. **Pay** starts the payment attempt.
 
 ## Present from SwiftUI
 

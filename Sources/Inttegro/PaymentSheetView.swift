@@ -26,6 +26,7 @@ struct PaymentSheetView: View {
     @State private var amountSuggestionsExpanded = false
     @State private var lineItemsExpanded = false
     @State private var isKeyboardPresented = false
+    @StateObject private var stripe = NativeStripe()
     @State private var redirectDestination: RedirectDestination?
     @State private var selectedDetent: PresentationDetent = Self.accountEntryDetent
     @ObservedObject var model: PaymentSheetViewModel
@@ -177,6 +178,10 @@ struct PaymentSheetView: View {
         ) { _ in
             isKeyboardPresented = false
         }
+        .background(StripePresentationAnchor(stripe: stripe).frame(width: 0, height: 0))
+        .onOpenURL { _ = PaymentSheet.handleStripeReturn($0) }
+        .onChange(of: model.selectedPaymentMethodID) { _ in stripe.clearCard() }
+        .onChange(of: stripe.hasCard) { model.cardValidityChanged($0) }
         .fullScreenCover(item: $redirectDestination) { destination in
             SafariView(url: destination.url)
                 .ignoresSafeArea()
@@ -221,7 +226,11 @@ struct PaymentSheetView: View {
 
     private var poweredByFooter: some View {
         HStack(spacing: 14) {
-            Text("Powered by Inttegro")
+            HStack(spacing: 4) {
+                Image(systemName: "lock.fill")
+                    .accessibilityHidden(true)
+                Text("Secured by Inttegro")
+            }
             Button("Terms") {
                 if let url = URL(string: "https://inttegro.com/terms") {
                     redirectDestination = RedirectDestination(url: url)
@@ -415,7 +424,7 @@ struct PaymentSheetView: View {
             .scrollDismissesKeyboard(.interactively)
 
             VStack(alignment: .leading, spacing: 10) {
-                paymentConsent
+                paymentConsent(mobileMoney: true)
                 if let amount = model.purchasePaymentAmount {
                     payButton(amount: amount, isProcessing: isProcessing)
                 }
@@ -752,6 +761,7 @@ struct PaymentSheetView: View {
         session: PaymentSheetSession,
         isProcessing: Bool
     ) -> some View {
+        let choosing = session.needsPicker && model.selectedMethod == nil
         let usesCompactPresentation = model.configuration.features.showLineItems
             && !lineItemsExpanded
             && !model.configuration.features.allowPaymentMethodChange
@@ -769,10 +779,38 @@ struct PaymentSheetView: View {
                         || session.lineItems.contains(where: { $0.amountSelection != nil }) {
                         lineItems(session, isProcessing: isProcessing)
                     }
-                    paymentMethodSection(
-                        session,
-                        showTitle: !usesCompactPresentation
-                    )
+                    if choosing {
+                        CheckoutPicker(methods: session.pickerMethods(
+                            allowChange: model.configuration.features.allowPaymentMethodChange
+                        ), applePayEnabled: stripe.appleRequest(session) != nil) { method, wallet in
+                            if method.kind == .stripe && (wallet || (method.stripeType != "card" && method.source == .new)) {
+                                collectStripe(method, wallet: wallet)
+                            } else {
+                                model.selectPaymentMethod(method.id)
+                            }
+                        }
+                        .disabled(isProcessing)
+                    } else {
+                        if session.needsPicker && (model.configuration.features.allowPaymentMethodChange || model.selectedMethod?.source != .saved) {
+                            Button("Change payment method", action: model.chooseMethod).disabled(isProcessing)
+                        }
+                        if model.selectedMethod?.kind == .mobileMoney, let quote = session.mobileMoneyQuote {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("You pay \(quote.converted.formatted)").font(.headline)
+                                Text("1 \(session.amount.currency.uppercased()) = \(quote.rate) GHS").font(.subheadline)
+                            }
+                        }
+                        if let method = model.selectedMethod, method.kind == .stripe {
+                            Text(method.label).font(.headline)
+                            if method.source == .new {
+                                stripe.cardInput.disabled(isProcessing)
+                            } else if let detail = method.detail {
+                                Text(detail).foregroundStyle(.secondary)
+                            }
+                        } else {
+                            paymentMethodSection(session, showTitle: !usesCompactPresentation)
+                        }
+                    }
                     if let failure = model.inlineFailure {
                         inlineFailure(failure)
                     }
@@ -784,12 +822,26 @@ struct PaymentSheetView: View {
             .id(model.selectedPaymentMethodID)
             .scrollDismissesKeyboard(.interactively)
 
-            VStack(alignment: .leading, spacing: 10) {
-                paymentConsent
-                payButton(amount: session.amount, isProcessing: isProcessing)
+            if !choosing {
+                VStack(alignment: .leading, spacing: 10) {
+                    paymentConsent(mobileMoney: model.selectedMethod?.kind == .mobileMoney)
+                    if model.selectedMethod?.kind == .mobileMoney, let quote = session.mobileMoneyQuote {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            if (quote.expiry ?? .distantPast) <= context.date ||
+                                model.inlineFailure?.code.hasPrefix("mobile_money_quote_") == true {
+                                Button("Refresh exchange rate") { Task { await model.refreshQuote() } }
+                                    .buttonStyle(.borderedProminent).disabled(isProcessing)
+                            } else {
+                                payButton(amount: quote.converted, isProcessing: isProcessing)
+                            }
+                        }
+                    } else {
+                        payButton(amount: session.amount, isProcessing: isProcessing)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, usesCompactPresentation ? 10 : 12)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, usesCompactPresentation ? 10 : 12)
         }
     }
 
@@ -817,8 +869,8 @@ struct PaymentSheetView: View {
         _ session: PaymentSheetSession,
         showTitle: Bool
     ) -> some View {
-        let attachedMethod = session.paymentMethods.first { $0.source == .saved }
-        let newMethod = session.paymentMethods.first { $0.source == .new }
+        let attachedMethod = session.paymentMethods.first { $0.kind == .mobileMoney && $0.source == .saved }
+        let newMethod = session.paymentMethods.first { $0.kind == .mobileMoney && $0.source == .new }
         return VStack(alignment: .leading, spacing: 14) {
             if showTitle {
                 Text("Pay with Mobile Money")
@@ -829,7 +881,7 @@ struct PaymentSheetView: View {
                selectedMethod.source == .saved {
                 HStack(spacing: 12) {
                     paymentMethodSummary(selectedMethod)
-                    if model.configuration.features.allowPaymentMethodChange,
+                    if !session.needsPicker, model.configuration.features.allowPaymentMethodChange,
                        let newMethod {
                         Button {
                             model.selectPaymentMethod(newMethod.id)
@@ -1776,31 +1828,42 @@ struct PaymentSheetView: View {
         )
     }
 
-    private var paymentConsent: some View {
-        Text(
-            "By paying, you authorize this Mobile Money request. "
-                + "Approval on your phone may be required."
-        )
-        .font(.footnote)
-        .foregroundStyle(.secondary)
-        .lineSpacing(2)
-        .accessibilityLabel(
-            "Payment consent. By paying, you authorize this Mobile Money request. "
-                + "Approval on your phone may be required."
-        )
+    private func paymentConsent(mobileMoney: Bool) -> some View {
+        let message = mobileMoney
+            ? "By paying, you authorize this Mobile Money request. Approval on your phone may be required."
+            : "By paying, you authorize the amount shown above. Your bank may ask you to verify the payment."
+        return Text(message)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .lineSpacing(2)
+            .accessibilityLabel("Payment consent. \(message)")
+    }
+
+    private func collectStripe(_ method: PaymentSheetSession.PaymentMethod, wallet: Bool) {
+        guard let attempt = model.beginStripe(method, wallet: wallet) else { return }
+        Task {
+            let result = await stripe.collect(attempt)
+            if let completion = await model.finishStripe(attempt, result: result) { onResult(completion) }
+        }
     }
 
     private func payButton(
         amount: PaymentSheetSession.Money,
         isProcessing: Bool
     ) -> some View {
-        let isEnabled = !isProcessing && model.canPay
-        let usesPrimaryStyle = isProcessing || model.canPay
+        let method = model.selectedMethod
+        let ready = method?.kind == .stripe ? (method?.source == .saved || stripe.hasCard) : model.canPay
+        let isEnabled = !isProcessing && ready
+        let usesPrimaryStyle = isProcessing || ready
         let shape = RoundedRectangle(
             cornerRadius: model.configuration.appearance.cornerRadius ?? 16
         )
 
         return Button {
+            if let method, method.kind == .stripe {
+                collectStripe(method, wallet: false)
+                return
+            }
             Task {
                 if let result = await model.pay() {
                     onResult(result)
@@ -1844,6 +1907,8 @@ struct PaymentSheetView: View {
 
     private func symbol(for kind: PaymentSheetSession.PaymentMethod.Kind) -> String {
         switch kind {
+        case .stripe:
+            "creditcard"
         case .zeboWallet:
             "wallet.bifold.fill"
         case .mobileMoney:
@@ -1915,7 +1980,7 @@ private extension Color {
     }
 }
 
-private enum PaymentSheetResources {
+enum PaymentSheetResources {
     #if SWIFT_PACKAGE
     static let bundle = Bundle.module
     #else

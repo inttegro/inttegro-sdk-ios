@@ -47,7 +47,9 @@ create an OpenTelemetry provider or choose an exporter for the application.
 
 The stream excludes Order and Payment IDs, customer and payer data,
 payment-method details, billing and shipping addresses, request and response
-bodies, redirect URLs, and raw error messages. Preserve this boundary when
+bodies, redirect URLs, and raw error messages. Never attach payment method IDs,
+confirmation or authentication tokens, secrets or challenge responses to
+host telemetry. Preserve this boundary when
 mapping events into another system. Use `flowID` and `requestID` for targeted
 correlation rather than high-cardinality metric labels.
 

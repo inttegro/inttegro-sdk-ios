@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 @MainActor
@@ -64,7 +65,10 @@ final class PaymentSheetViewModel: ObservableObject {
     @Published private(set) var inlineFailure: PaymentSheetFailure?
     @Published private(set) var validationMessages: [Field: String] = [:]
     @Published var selectedPaymentMethodID: String? {
-        didSet { emitChangeIfNeeded() }
+        didSet {
+            if oldValue != selectedPaymentMethodID { stripeCardComplete = false }
+            emitChangeIfNeeded()
+        }
     }
     @Published private(set) var mobileMoneyNetwork: PaymentSheetMobileMoneyInput.Network? {
         didSet { emitChangeIfNeeded() }
@@ -212,12 +216,21 @@ final class PaymentSheetViewModel: ObservableObject {
             && (amountSelection.maximum.map { selectedAmountValue <= $0 } ?? true)
     }
 
+    private var stripeCardComplete = false
+
+    func cardValidityChanged(_ complete: Bool) {
+        guard selectedMethod?.stripeType == "card", selectedMethod?.source == .new else { return }
+        stripeCardComplete = complete
+        emitChangeIfNeeded()
+    }
+
     var canPay: Bool {
         if case .purchasePayment = state {
             return mobileMoneyPaymentReady
         }
         guard let method = selectedMethod else { return false }
         guard method.source == .new else { return true }
+        if method.kind == .stripe { return stripeCardComplete }
         return mobileMoneyPaymentReady
     }
 
@@ -286,6 +299,13 @@ final class PaymentSheetViewModel: ObservableObject {
         validationMessages[field]
     }
 
+    func chooseMethod() {
+        guard case .ready = state else { return }
+        selectedPaymentMethodID = nil
+        inlineFailure = nil
+        validationMessages = [:]
+    }
+
     func selectPaymentMethod(_ id: String) {
         selectedPaymentMethodID = id
         inlineFailure = nil
@@ -341,7 +361,7 @@ final class PaymentSheetViewModel: ObservableObject {
             guard session.expiresAt > Date() else {
                 throw PaymentSheetError.checkoutExpired
             }
-            selectedPaymentMethodID = session.paymentMethods.first?.id
+            selectedPaymentMethodID = session.defaultMethodID
             state = .ready(session)
             telemetry.emit(.checkoutLoadSucceeded)
             lifecycle.emit(.ready)
@@ -422,21 +442,31 @@ final class PaymentSheetViewModel: ObservableObject {
                 currency: selection.currency
             )
         }
-        state = .purchasePayment(
-            intent,
-            .init(
-                productID: product.id,
-                quantity: product.amountSelection == nil ? selectedPurchaseQuantity : 1,
-                selectedAmount: selectedAmount,
-                customer: .init(
-                    name: name,
-                    emailAddress: purchaseCustomerEmail.trimmedOrNil,
-                    phoneNumber: purchaseCustomerPhone.trimmedOrNil
-                )
-            ),
-            isProcessing: false,
-            failure: nil
+        let selection = PaymentSheetPurchaseSelection(
+            productID: product.id,
+            quantity: product.amountSelection == nil ? selectedPurchaseQuantity : 1,
+            selectedAmount: selectedAmount,
+            customer: .init(
+                name: name,
+                emailAddress: purchaseCustomerEmail.trimmedOrNil,
+                phoneNumber: purchaseCustomerPhone.trimmedOrNil
+            )
         )
+        if let checkout = adapter as? CheckoutPaymentSheetAdapter {
+            state = .purchaseIntent(intent, isProcessing: true, failure: nil)
+            do {
+                let session = try await checkout.preparePurchase(id: intent.id, selection: selection)
+                guard session.expiresAt > Date() else { throw PaymentSheetError.checkoutExpired }
+                amountOrderID = session.id
+                selectedPaymentMethodID = session.defaultMethodID
+                state = .ready(session)
+                lifecycle.emit(.orderPrepared, order: CheckoutOrder(session: session, status: .requiresPayment))
+            } catch {
+                state = .purchaseIntent(intent, isProcessing: false, failure: Self.failure(from: error))
+            }
+        } else {
+            state = .purchasePayment(intent, selection, isProcessing: false, failure: nil)
+        }
         emitChangeIfNeeded()
     }
 
@@ -472,7 +502,7 @@ final class PaymentSheetViewModel: ObservableObject {
             guard session.expiresAt > Date() else {
                 throw PaymentSheetError.checkoutExpired
             }
-            selectedPaymentMethodID = session.paymentMethods.first?.id
+            selectedPaymentMethodID = session.defaultMethodID
             state = .ready(session)
             emitChangeIfNeeded()
         } catch {
@@ -501,6 +531,72 @@ final class PaymentSheetViewModel: ObservableObject {
         )
     }
 
+    func refreshQuote() async {
+        guard case let .ready(session) = state else { return }
+        state = .processing(session)
+        do {
+            let next = try await adapter.retrieveCheckout(orderID: session.id)
+            selectedPaymentMethodID = next.defaultMethodID
+            inlineFailure = nil
+            state = .ready(next)
+            emitChangeIfNeeded()
+        } catch {
+            inlineFailure = Self.failure(from: error)
+            state = .ready(session)
+        }
+    }
+
+    private var stripeAttempt: StripeAttempt?
+
+    func beginStripe(_ method: PaymentSheetSession.PaymentMethod, wallet: Bool) -> StripeAttempt? {
+        guard case let .ready(session) = state, stripeAttempt == nil,
+              let checkout = adapter as? CheckoutPaymentSheetAdapter,
+              method.kind == .stripe, method.stripe?.valid == true,
+              session.pickerMethods(allowChange: configuration.features.allowPaymentMethodChange).contains(method),
+              !wallet || (method.source == .new && method.stripeType == "card") else { return nil }
+        let attempt = StripeAttempt(session: session, method: method, wallet: wallet, checkout: checkout)
+        stripeAttempt = attempt
+        lastChangeComplete = false
+        lastChangePaymentMethod = wallet ? "apple_pay" : method.stripeType
+        lifecycle.emit(.change, complete: false, paymentMethod: lastChangePaymentMethod)
+        inlineFailure = nil
+        state = .processing(session)
+        lifecycle.emit(.paymentAttemptStarted, order: CheckoutOrder(session: session, status: .requiresPayment))
+        telemetry.emit(.paymentAttemptStarted)
+        return attempt
+    }
+
+    func finishStripe(_ attempt: StripeAttempt, result: StripeCollectionResult) async -> PaymentSheetResult? {
+        guard attempt === stripeAttempt, let checkout = adapter as? CheckoutPaymentSheetAdapter else { return nil }
+        stripeAttempt = nil
+        let session = attempt.session
+        selectedPaymentMethodID = nil
+        do {
+            if attempt.submitted {
+                if let outcome = try await checkout.stripeResult(session: session) {
+                    return handle(outcome, session: session)
+                }
+                // Provider completion can precede the webhook. Only Checkout may declare payment complete.
+                if result == .completed { return handle(.pending(nil), session: session) }
+            }
+            if result == .failed {
+                throw PaymentSheetError.confirmationFailed(code: "stripe_collection_failed",
+                    message: "We couldn’t complete that payment. Please try again or choose another method.")
+            }
+            state = .ready(session)
+        } catch {
+            if result == .completed && attempt.submitted { return handle(.pending(nil), session: session) }
+            let failure = Self.failure(from: error)
+            inlineFailure = failure
+            state = .ready(session)
+            lifecycle.emit(.paymentAttemptFailed,
+                           order: CheckoutOrder(session: session, status: .requiresPayment),
+                           failure: failure.checkoutFailure(recoverable: true))
+        }
+        emitChangeIfNeeded()
+        return nil
+    }
+
     func pay() async -> PaymentSheetResult? {
         if case let .purchasePayment(intent, purchaseSelection, false, _) = state {
             guard let paymentSelection = mobileMoneySelection() else { return nil }
@@ -518,7 +614,7 @@ final class PaymentSheetViewModel: ObservableObject {
                     paymentSelection: paymentSelection
                 )
                 amountOrderID = result.session.id
-                selectedPaymentMethodID = result.session.paymentMethods.first?.id
+                selectedPaymentMethodID = result.session.defaultMethodID
                 let order = CheckoutOrder(
                     session: result.session,
                     status: .requiresPayment
@@ -689,6 +785,7 @@ final class PaymentSheetViewModel: ObservableObject {
         }) else {
             return nil
         }
+        guard method.kind != .stripe else { return nil }
         guard method.source == .new else {
             return .saved(method)
         }
@@ -798,9 +895,7 @@ final class PaymentSheetViewModel: ObservableObject {
             paymentMethod = "mobile_money"
         case .ready:
             complete = canPay
-            paymentMethod = selectedMethod?.kind == .mobileMoney
-                ? "mobile_money"
-                : nil
+            paymentMethod = selectedMethod?.kind == .mobileMoney ? "mobile_money" : selectedMethod?.stripeType
         default:
             return
         }

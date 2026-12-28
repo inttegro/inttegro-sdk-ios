@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0 - 2026-12-28
+
+- Show Apple Pay, preferred and local methods, then **More payment methods**.
+- Review foreign-currency Mobile Money payments in GHS inside the sheet.
+- Collect cards in the Inttegro sheet and support native payment forms and wallets for direct and MoR merchants.
+- Verify payment with Checkout after authentication. See the README for app return and wallet setup.
+- Prepare the Order on Continue for Buy links so the payer sees eligible methods.
+- Report the selected method type in payment sheet change events.
+
 ## 0.4.3 - 2026-10-17
 
 - Add configurable payment-sheet titles.
@@ -33,7 +42,7 @@
 - Keep fixed-price items locked while exposing an accessible, compact amount-change
   affordance for editable line items.
 - Refine the native payment sheet's entry, confirmation, authorization, and
-  completion states on iOS and Android.
+  completion states on Android.
 - Split native framework bridges from the focused iOS and Android payment modules.
 
 ## 0.2.0 - 2026-09-10

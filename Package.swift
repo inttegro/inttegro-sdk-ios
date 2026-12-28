@@ -10,6 +10,7 @@ let package = Package(
         .library(name: "InttegroBridge", targets: ["InttegroBridge"]),
     ],
     dependencies: [
+        .package(url: "https://github.com/stripe/stripe-ios-spm.git", exact: "27.2.0"),
         .package(
             url: "https://github.com/swiftlang/swift-docc-plugin",
             exact: "1.5.0"
@@ -18,6 +19,12 @@ let package = Package(
     targets: [
         .target(
             name: "Inttegro",
+            dependencies: [
+                .product(name: "StripePayments", package: "stripe-ios-spm"),
+                .product(name: "StripePaymentsUI", package: "stripe-ios-spm"),
+                .product(name: "StripePaymentSheet", package: "stripe-ios-spm"),
+                .product(name: "StripeApplePay", package: "stripe-ios-spm"),
+            ],
             resources: [.process("Resources")]
         ),
         .target(

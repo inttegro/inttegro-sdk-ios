@@ -16,6 +16,22 @@ The host may supply restrained values through
 and platform environment. Inttegro retains control of validation, state
 transitions, payment-method semantics, accessibility labels, and security copy.
 
+## Choose a payment method
+
+Apple Pay appears first when the app, order and device support it. The sheet
+then shows the preferred method and a local method. If both are the same,
+the next distinct eligible method appears. Mobile Money precedes Card in Ghana.
+Other methods are available under **More payment methods**.
+
+A Ghanaian wallet can pay an eligible order from abroad. For a foreign invoice
+the customer reviews the exchange rate and GHS debit before paying. An expired
+quote requires a fresh review.
+
+Customers enter card details in the sheet. For other eligible methods, the
+sheet opens the selected form or wallet. Direct and Merchant of Record
+payments use the same SDK configuration.
+See the [iOS card and authentication screens](https://studio.inttegro.dev/mobile/ios#native-payment-sheet).
+
 ## Choose optional content
 
 ``PaymentSheetConfiguration/Features`` keeps the current behavior as its

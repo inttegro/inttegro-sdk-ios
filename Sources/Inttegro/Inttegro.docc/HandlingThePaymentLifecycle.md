@@ -10,9 +10,11 @@ idempotent payment attempt, and then follows the server response:
 
 1. A confirmation challenge asks the payer for the exact numeric token size and
    observes server-controlled expiry and resend timing.
-2. A secure redirect opens in a system browser surface.
-3. Provider or device authorization keeps the sheet waiting while Checkout is
-   polled.
+2. A bank may require a native 3D Secure challenge, an app switch or a
+   browser redirect. Pass incoming payment URLs to the SDK as described in
+   <doc:GettingStarted>.
+3. The sheet checks Checkout after authentication. A successful callback
+   can arrive before the Order is paid.
 4. A recoverable attempt failure returns to a usable form with safe guidance.
 
 These states do not invoke the host completion handler. This prevents an

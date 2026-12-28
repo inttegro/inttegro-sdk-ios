@@ -6,8 +6,8 @@ import Foundation
 /// backed by a Purchase Intent. The SDK intentionally
 /// does not accept a merchant API key or merchant-supplied display terms:
 /// Checkout remains authoritative for pricing, merchant identity, and the
-/// finalized Order. A Purchase Intent does not create its Order until the payer
-/// submits payment.
+/// finalized Order. A Purchase Intent becomes an Order when the payer
+/// continues to payment selection.
 ///
 /// Configuration is validated synchronously. Reuse it for retries of the same
 /// presentation, and create a new value when its Checkout reference or
@@ -422,7 +422,7 @@ public struct PaymentSheetPurchaseSelection: Sendable, Equatable {
 /// Client-safe policy for creating or editing a customer-selected checkout.
 ///
 /// ``purchaseIntentID`` is present while collecting Buy-link choices for the
-/// later atomic Order-and-payment request;
+/// order preparation request;
 /// ``orderID`` is present while changing a still-pristine existing Order.
 public struct PaymentSheetAmountSelection: Sendable, Equatable {
     /// One convenient amount suggested by the merchant.
@@ -530,6 +530,8 @@ public struct PaymentSheetSession: Sendable, Equatable {
             case zeboWallet = "zebo_wallet"
             /// A Ghanaian Mobile Money account.
             case mobileMoney = "mobile_money"
+            /// Cards, device wallets and other methods collected through native payment forms.
+            case stripe
         }
 
         /// Where the method came from for this presentation.
@@ -550,6 +552,12 @@ public struct PaymentSheetSession: Sendable, Equatable {
         public let label: String
         /// Optional secondary payer-facing description.
         public let detail: String?
+
+        /// Processor method identifier for the selected form (including saved methods).
+        public internal(set) var stripeType: String?
+        var stripe: NativeStripeAccount?
+        /// Additional choices are initially collapsed below the primary rows.
+        public internal(set) var isAdditional = false
 
         /// Creates a selectable method for a custom adapter or preview.
         public init(
@@ -623,6 +631,17 @@ public struct PaymentSheetSession: Sendable, Equatable {
     public let merchant: Merchant
     /// Checkout-calculated amount the payer is authorizing.
     public let amount: Money
+    var mobileMoneyQuote: MobileMoneyQuote?
+    func pickerMethods(allowChange: Bool) -> [PaymentMethod] {
+        guard !allowChange, var saved = paymentMethods.first(where: { $0.source == .saved }) else {
+            return paymentMethods
+        }
+        saved.isAdditional = false
+        return [saved]
+    }
+    var needsPicker: Bool { paymentMethods.contains { $0.kind == .stripe } }
+    var defaultMethodID: String? { needsPicker ? nil : paymentMethods.first?.id }
+
     /// Saved and collectable payment-method choices.
     public let paymentMethods: [PaymentMethod]
     /// Time after which the client must stop using this Checkout projection.

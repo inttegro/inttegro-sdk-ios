@@ -13,6 +13,13 @@ import Inttegro
 @MainActor
 @objc(InttegroPaymentSheetCoordinator)
 public final class PaymentSheetCoordinator: NSObject {
+    /// Routes an iOS return URL to the active payment authentication flow.
+    @objc(handleStripeReturn:)
+    @discardableResult
+    public static func handleStripeReturn(_ url: URL) -> Bool {
+        PaymentSheet.handleStripeReturn(url)
+    }
+
     /// Objective-C completion used when validating cross-platform configuration.
     public typealias InitializationCompletion = (String?, String?) -> Void
     /// Objective-C completion containing a result payload or stable error.

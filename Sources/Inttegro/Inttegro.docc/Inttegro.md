@@ -7,8 +7,11 @@ Collect payment with a native iOS experience backed by Inttegro Checkout.
 The Inttegro SDK presents the same payment journey used by hosted Checkout,
 adapted to system sheets, Dynamic Type, VoiceOver, keyboard behavior, and the
 interaction conventions of iPhone and iPad. Checkout supplies merchant identity,
-amount, payment-method choices, and optional line items; the application supplies
-only a public finalized Order ID and presentation preferences.
+amount, payment methods and optional line items. Pass a public finalized Order
+ID or a Buy link's Purchase Intent ID. Mobile Money uses the Inttegro sheet.
+Customers can also enter card details in the sheet, use Apple Pay or choose
+another eligible method.
+A bank can request a 3D Secure challenge or an external redirect.
 
 Use ``PaymentSheet`` from UIKit or ``InttegroPaymentSheet`` from SwiftUI. Both
 entry points share the same state machine, public Checkout transport, result
