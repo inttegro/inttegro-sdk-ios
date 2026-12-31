@@ -1204,12 +1204,14 @@ struct CheckoutPaymentSheetAdapterTests {
             {"order":{"id":"or_test","status":"requires_payment","payment":{"status":"requires_action","next_action":{"type":"authenticate_payment"}}}}
             """
             let secret = "pi_test_secret_example"
-            for mismatch in [false, true] {
-                let changed = mismatch ? (direct ? "" : #","account_id":"acct_unrelated""#) : suffix
+            for mismatch in ["none", "account", "provider", "key"] {
+                let changed = mismatch == "account" ? (direct ? "" : #","account_id":"acct_unrelated""#) : suffix
+                let provider = mismatch == "provider" ? "unknown" : "stripe"
+                let key = mismatch == "key" ? "pk_test_other" : "pk_test_example"
                 let transport = StubTransport(responses: [
                     "/checkout/lookup": lookup, "/checkout/pay": response,
-                    "/checkout/stripe_intent": """
-                    {"stripe":{"client_secret":"\(secret)","publishable_key":"pk_test_example"\(changed)}}
+                    "/checkout/payment_credentials": """
+                    {"payment_credentials":{"provider":"\(provider)","stripe":{"client_secret":"\(secret)","publishable_key":"\(key)"\(changed)}}}
                     """,
                 ])
                 let adapter = makeAdapter(transport)
@@ -1219,8 +1221,8 @@ struct CheckoutPaymentSheetAdapterTests {
                 do {
                     let received = try await adapter.submitStripe(session: session, method: session.paymentMethods[0],
                         reference: reference, returnURL: callback, requiresSecret: !direct)
-                    #expect(!mismatch && received == secret)
-                } catch PaymentSheetError.checkoutUnavailable { #expect(mismatch) }
+                    #expect(mismatch == "none" && received == secret)
+                } catch PaymentSheetError.checkoutUnavailable { #expect(mismatch != "none") }
                 let pay = try #require(await transport.request(for: "/checkout/pay")?.httpBody)
                 let body = try #require(JSONSerialization.jsonObject(with: pay) as? [String: Any])
                 let amount = try #require(body["expected_amount"] as? [String: Any])
@@ -1229,10 +1231,71 @@ struct CheckoutPaymentSheetAdapterTests {
                 let data = try #require(body["payment_method_data"] as? [String: Any])
                 #expect(data["type"] as? String == type)
                 #expect(data["stripe"] as? [String: String] == [field: reference, "return_url": callback])
-                let intent = try #require(await transport.request(for: "/checkout/stripe_intent")?.httpBody)
-                #expect(try JSONSerialization.jsonObject(with: intent) as? [String: String] == ["order_id": "or_test", field: reference])
+                let token = try #require(body["authentication_token"] as? String)
+                #expect(token.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil)
+                let read = try #require(await transport.request(for: "/checkout/payment_credentials"))
+                #expect(read.value(forHTTPHeaderField: "Idempotency-Key") == nil)
+                let credentials = try #require(read.httpBody)
+                #expect(try JSONSerialization.jsonObject(with: credentials) as? [String: String] ==
+                    ["order_id": "or_test", "authentication_token": token])
+                #expect(await transport.request(for: "/checkout/stripe_intent") == nil)
             }
         }
+    }
+
+    @Test("An attached card reuses its proof on a transport retry and rotates it on a new attempt")
+    func nativeCredentialRetry() async throws {
+        let lookup = """
+        {"order":{"id":"or_test","status":"requires_payment","payment":{
+          "amount":{"value":1250,"currency":"EUR"},"payment_method":{"id":"pm_1","type":"card","card":{"last4":"4242"}},
+          "payment_method_types":{"card":{"enabled":true,"stripe":{"publishable_key":"pk_test_example","account_id":"acct_merchant"}}}
+        }}}
+        """
+        let challenge = #"{"order":{"id":"or_test","status":"requires_payment","payment":{"next_action":{"type":"authenticate_payment"}}}}"#
+        let credentials = """
+        {"payment_credentials":{"provider":"stripe","stripe":{
+          "client_secret":"pi_test_secret_example","publishable_key":"pk_test_example","account_id":"acct_merchant"
+        }}}
+        """
+        let transport = SequencedStubTransport(responses: [
+            .init(statusCode: 200, body: lookup, headers: [:]),
+            .init(statusCode: 503, body: "{}", headers: ["Retry-After": "1"]),
+            .init(statusCode: 200, body: challenge, headers: [:]),
+            .init(statusCode: 503, body: "{}", headers: ["Retry-After": "1"]),
+            .init(statusCode: 200, body: credentials, headers: [:]),
+            .init(statusCode: 200, body: #"{"order":{"id":"or_test","status":"paid"}}"#, headers: [:]),
+        ])
+        let adapter = CheckoutPaymentSheetAdapter(
+            baseURL: URL(string: "https://example.test")!,
+            executeRequest: { try await transport.execute($0) },
+            retrySleeper: { _ in }
+        )
+        let session = try await adapter.retrieveCheckout(orderID: "or_test")
+        let saved = try #require(session.paymentMethods.first { $0.id == "pm_1" })
+        let callback = "inttegro-org.example://stripe-return"
+        let secret = try await adapter.submitStripe(session: session, method: saved, reference: nil, returnURL: callback)
+        #expect(secret == "pi_test_secret_example")
+        let completed = try await adapter.submitStripe(session: session, method: saved, reference: nil, returnURL: callback)
+        #expect(completed == nil)
+        let requests = await transport.requests
+        try #require(requests.map { $0.url?.path } == [
+            "/checkout/lookup", "/checkout/pay", "/checkout/pay",
+            "/checkout/payment_credentials", "/checkout/payment_credentials", "/checkout/pay",
+        ])
+        let keys = await transport.idempotencyKeys
+        try #require(keys.count == 3)
+        #expect(keys[0] == keys[1] && keys[1] != keys[2])
+        #expect(requests[1].httpBody == requests[2].httpBody)
+        let bodies = try requests.map { request in
+            let body = try #require(request.httpBody)
+            return try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        }
+        let token = try #require(bodies[1]["authentication_token"] as? String)
+        #expect(bodies[1]["payment_method_id"] as? String == "pm_1")
+        #expect(bodies[3] as? [String: String] == ["order_id": "or_test", "authentication_token": token])
+        #expect(requests[3].httpBody == requests[4].httpBody)
+        let nextToken = try #require(bodies[5]["authentication_token"] as? String)
+        #expect(nextToken != token)
     }
 
     private func makeAdapter(_ transport: StubTransport) -> CheckoutPaymentSheetAdapter {
@@ -1253,6 +1316,7 @@ private actor SequencedStubTransport {
     }
 
     private var responses: [Response]
+    private(set) var requests: [URLRequest] = []
     private(set) var idempotencyKeys: [String] = []
 
     init(responses: [Response]) {
@@ -1260,6 +1324,7 @@ private actor SequencedStubTransport {
     }
 
     func execute(_ request: URLRequest) throws -> (Data, URLResponse) {
+        requests.append(request)
         guard !responses.isEmpty, let url = request.url else {
             throw URLError(.badServerResponse)
         }

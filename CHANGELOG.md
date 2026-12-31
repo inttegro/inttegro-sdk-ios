@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1 - 2026-12-31
+
+- Read payment credentials for the active attempt inside the native payment sheet.
+
 ## 0.5.0 - 2026-12-28
 
 - Show Apple Pay, preferred and local methods, then **More payment methods**.

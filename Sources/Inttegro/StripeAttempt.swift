@@ -18,11 +18,12 @@ final class StripeAttempt {
         self.checkout = checkout
     }
 
-    func submit(_ reference: String, returnURL: String) async throws -> String? {
+    func submit(_ reference: String?, returnURL: String) async throws -> String? {
         guard !submitted else { throw PaymentSheetError.checkoutUnavailable }
         submitted = true
         return try await checkout.submitStripe(
-            session: session, method: method, reference: reference, returnURL: returnURL, requiresSecret: wallet || reference.hasPrefix("ctoken_")
+            session: session, method: method, reference: reference, returnURL: returnURL,
+            requiresSecret: wallet || reference?.hasPrefix("ctoken_") == true
         )
     }
 }

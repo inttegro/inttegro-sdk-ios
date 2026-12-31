@@ -96,10 +96,8 @@ final class NativeStripe: NSObject, ObservableObject, STPAuthenticationContext, 
         }
         if attempt.method.source == .saved || type == "card" {
             do {
-                let reference: String
-                if attempt.method.source == .saved {
-                    reference = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
-                } else {
+                var reference: String?
+                if attempt.method.source != .saved {
                     guard let params else { return .failed }
                     reference = try await withCheckedThrowingContinuation { completion in
                         client.createPaymentMethod(with: params) { method, _ in

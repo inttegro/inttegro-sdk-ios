@@ -21,7 +21,7 @@ Or add Inttegro to your package manifest:
 dependencies: [
     .package(
         url: "https://github.com/inttegro/inttegro-sdk-ios.git",
-        from: "0.5.0"
+        from: "0.5.1"
     ),
 ]
 ```
@@ -29,7 +29,7 @@ dependencies: [
 For CocoaPods, add the tagged source to your `Podfile` and run `pod install`.
 
 ```ruby
-pod 'Inttegro', :git => 'https://github.com/inttegro/inttegro-sdk-ios.git', :tag => 'v0.5.0'
+pod 'Inttegro', :git => 'https://github.com/inttegro/inttegro-sdk-ios.git', :tag => 'v0.5.1'
 ```
 
 Import the `Inttegro` module in your app.
@@ -56,7 +56,7 @@ presentation behavior.
 
 ## Native payment flow
 
-Rebuild your app with version `0.5.0` to offer cards, wallets and eligible local methods.
+Rebuild your app with version `0.5.1` to offer cards, wallets and eligible local methods.
 
 ### Test card payment
 

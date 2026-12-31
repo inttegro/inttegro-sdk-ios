@@ -359,35 +359,37 @@ public struct CheckoutPaymentSheetAdapter: PaymentSheetAdapter {
         return try paymentOutcome(from: envelope)
     }
 
-    // The device submits only a Stripe reference or an already attached Inttegro method.
-    // A client secret is retrieved separately and only by the originating attempt.
+    // StripeAttempt submits once. Transport retries reuse the same request, so neither
+    // the proof nor the client secret needs to live in the adapter's attempt cache.
     func submitStripe(
         session: PaymentSheetSession, method: PaymentSheetSession.PaymentMethod,
-        reference: String, returnURL: String, requiresSecret: Bool = false
+        reference: String?, returnURL: String, requiresSecret: Bool = false
     ) async throws -> String? {
         guard let account = method.stripe, account.valid, let type = method.stripeType,
               session.paymentMethods.contains(method), method.kind == .stripe,
               session.amount.value > 0 else { throw PaymentSheetError.checkoutUnavailable }
 
+        let token = SymmetricKey(size: .bits256).withUnsafeBytes { bytes in
+            bytes.map { String(format: "%02x", $0) }.joined()
+        }
         let amount = session.amount
         var body: [String: Any] = [
             "order_id": session.id,
+            "authentication_token": token,
             "expected_amount": ["value": amount.value, "currency": amount.currency.lowercased()],
         ]
-        let field: String
         if method.source == .saved {
-            field = "authentication_token"
+            guard reference == nil else { throw PaymentSheetError.checkoutUnavailable }
             body["payment_method_id"] = method.id
-            body[field] = reference
         } else {
-            field = reference.hasPrefix("pm_") ? "payment_method_id" : "confirmation_token_id"
+            guard let reference else { throw PaymentSheetError.checkoutUnavailable }
+            let field = reference.hasPrefix("pm_") ? "payment_method_id" : "confirmation_token_id"
             body["payment_method_data"] = [
                 "type": type,
                 "stripe": [field: reference, "return_url": returnURL],
             ]
         }
-        let fingerprint = "\(session.id)#\(amount.currency)#\(amount.value)#\(method.id)#\(reference)#\(returnURL)"
-        let key = await attemptKeys.key(operation: "pay", fingerprint: fingerprint)
+        let key = UUID().uuidString.lowercased()
         let payment = try await post(path: "checkout/pay", body: body, idempotencyKey: key)
         if let error = payment.error ?? payment.order?.payment?.latestError {
             throw error.confirmationError(metadata: payment.metadata)
@@ -396,10 +398,13 @@ public struct CheckoutPaymentSheetAdapter: PaymentSheetAdapter {
         if !requiresSecret, payment.order?.payment?.nextAction?.type != "authenticate_payment" {
             return nil
         }
-        let intent = try await post(
-            path: "checkout/stripe_intent", body: ["order_id": session.id, field: reference]
+        let response = try await post(
+            path: "checkout/payment_credentials", body: ["order_id": session.id, "authentication_token": token]
         )
-        guard intent.error == nil, let stripe = intent.stripe, stripe.publishableKey == account.publishableKey,
+        guard response.error == nil, let credentials = response.paymentCredentials,
+              credentials.provider == "stripe" else { throw PaymentSheetError.checkoutUnavailable }
+        let stripe = credentials.stripe
+        guard stripe.publishableKey == account.publishableKey,
               stripe.accountID == account.accountID, stripe.clientSecret.hasPrefix("pi_"),
               stripe.clientSecret.contains("_secret_") else { throw PaymentSheetError.checkoutUnavailable }
         return stripe.clientSecret
@@ -535,7 +540,7 @@ public struct CheckoutPaymentSheetAdapter: PaymentSheetAdapter {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("inttegro-sdk-ios/0.5.0", forHTTPHeaderField: "User-Agent")
+        request.setValue("inttegro-sdk-ios/0.5.1", forHTTPHeaderField: "User-Agent")
         telemetry?.applyTraceContext(to: &request)
         if let idempotencyKey {
             request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
@@ -582,7 +587,7 @@ public struct CheckoutPaymentSheetAdapter: PaymentSheetAdapter {
             )
 
             if httpResponse.statusCode == 503,
-               idempotencyKey != nil,
+               idempotencyKey != nil || path == "checkout/payment_credentials",
                attempt == 0,
                let retryAfterSeconds = metadata.retryAfterSeconds {
                 attempt += 1
@@ -660,7 +665,11 @@ private actor PaymentAttemptKeys {
 
 private struct CheckoutEnvelope: Decodable {
     let order: CheckoutOrderResponse?
-    struct StripeIntent: Decodable {
+    struct PaymentCredentials: Decodable {
+        let provider: String
+        let stripe: StripeCredentials
+    }
+    struct StripeCredentials: Decodable {
         let clientSecret: String
         let publishableKey: String
         let accountID: String?
@@ -670,13 +679,14 @@ private struct CheckoutEnvelope: Decodable {
             case accountID = "account_id"
         }
     }
-    let stripe: StripeIntent?
+    let paymentCredentials: PaymentCredentials?
     let purchaseIntent: CheckoutPurchaseIntent?
     let error: CheckoutAPIError?
     var metadata = CheckoutResponseMetadata()
 
     private enum CodingKeys: String, CodingKey {
-        case order, error, stripe
+        case order, error
+        case paymentCredentials = "payment_credentials"
         case purchaseIntent = "purchase_intent"
     }
 }
